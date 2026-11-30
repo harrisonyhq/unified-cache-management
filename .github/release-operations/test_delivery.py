@@ -130,7 +130,7 @@ class DeliveryContracts(unittest.TestCase):
     def test_gate_blocks_pending_scope_edits_without_applying_them(self):
         self.api.items[1]["body"] = self.api.items[1]["body"].replace(
             "### Change Log",
-            "- New requirement\n\n  description:\n    New work.\n\n  assignee:\n\n  pull_requests:\n\n### Change Log",
+            "- New requirement\n  description: New work.\n\n### Change Log",
         )
         with self.assertRaisesRegex(OperationError, "blocked"):
             self.controller.delivery_gate(RUN)
