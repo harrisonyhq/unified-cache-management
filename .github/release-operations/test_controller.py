@@ -17,10 +17,14 @@ from presentation import (
 )
 from syntax import (
     OperationError,
-    clear_pending_requirements,
+    bind_entries,
+    field,
     issue_reference,
     parse_release,
+    patch_pull_requests,
+    patch_references,
 )
+from taskcards import task_requirements
 
 REPOSITORY = "harrisonyhq/unified-cache-management"
 PLAN = """### Release Information
@@ -31,10 +35,11 @@ release_manager: @harrisonyhq
 test_lead:
 release_date: TBD
 
-### Pending Requirements
+### Requirements
 
-- Connector v2 initial integration
-  assignee: @harrisonyhq
+- Connector v2
+  initial integration []
+
   description:
     Implement the connector.
 
@@ -42,8 +47,18 @@ release_date: TBD
     - Pass the integration test.
     - Document the interface.
 
-- Store interface
-  description: Implement the first interface.
+  assignee: @harrisonyhq
+
+  pull_requests:
+
+- Store interface []
+
+  description:
+    Implement the first interface.
+
+  assignee:
+
+  pull_requests:
 
 ### Change Log
 
@@ -132,94 +147,259 @@ class ParserContracts(unittest.TestCase):
         )
         self.assertEqual(release_body(body, state, REPOSITORY), expected)
 
-    def test_compact_fields_preserve_multiline_description_and_mixed_prs(self):
+    def test_native_pr_display_keeps_issue_identity(self):
         body = PLAN.replace(
-            "  description: Implement the first interface.",
-            f"  description: Implement the first interface.\n"
-            f"    - Verify storage.\n"
-            f"  prs: #20, https://github.com/{REPOSITORY}/pull/21,\n"
-            f"    #20, #22",
+            "initial integration []",
+            f"initial integration [Feature](https://github.com/{REPOSITORY}/issues/14)",
         )
-        first, second = parse_release(body, REPOSITORY)["entries"]
-        self.assertEqual(first["title"], "Connector v2 initial integration")
-        self.assertIn("\n\nAcceptance criteria:\n- Pass", first["description"])
+        updated = patch_pull_requests(
+            body,
+            {14: [{"number": 20, "state": "closed", "merged_at": None}]},
+            REPOSITORY,
+        )
+        self.assertIn("initial integration #14", updated)
+        self.assertIn("    - #20 | closed", updated)
         self.assertEqual(
-            second["description"], "Implement the first interface.\n- Verify storage."
+            parse_release(updated, REPOSITORY), parse_release(body, REPOSITORY)
         )
-        self.assertEqual(second["requested_prs"], [20, 21, 22])
-        self.assertIsNone(second["developer"])
+
+    def test_multiline_title_description_and_empty_fields(self):
+        parsed = parse_release(PLAN, REPOSITORY)
+        self.assertEqual(
+            parsed["entries"][0]["title"], "Connector v2 initial integration"
+        )
+        self.assertIn(
+            "\n\nAcceptance criteria:\n- Pass", parsed["entries"][0]["description"]
+        )
+        self.assertIsNone(parsed["entries"][1]["developer"])
+        self.assertEqual(field("assignee:\nnext: @someone", "assignee"), "")
+        self.assertEqual(parsed["metadata"]["test_lead"], "")
 
     def test_actual_release_checklist_is_english_and_parses(self):
+        root = Path(__file__).parent
         template = (
-            Path(__file__).parent.parent / "ISSUE_TEMPLATE/900-release-checklist.yml"
-        ).read_text(encoding="utf-8")
+            root.parent / "ISSUE_TEMPLATE/900-release-checklist.yml"
+        ).read_text()
         self.assertTrue(template.isascii())
         block = re.search(
-            r"(?ms)^        - Requirement title\n.*?(?=^        -->)", template
+            r"(?ms)^        - \[ \] Requirement title\n.*?(?=^        -->)", template
         )[0]
-        entries_text = "\n".join(line[8:] for line in block.splitlines())
-        body = PLAN.split("- Connector", 1)[0] + entries_text
-        first, second = parse_release(body, REPOSITORY)["entries"]
-        self.assertEqual(first["requested_prs"], [123, 456])
-        self.assertEqual(second["number"], 789)
-        self.assertNotIn("<details>", template)
-
-    def test_old_requirements_are_not_treated_as_pending_input(self):
-        body = PLAN.replace(
-            "### Pending Requirements",
-            "### Requirements\n\n<details>Old material</details>\n\n### Pending Requirements",
+        requirement = "\n".join(line[8:] for line in block.splitlines())
+        example = (
+            PLAN.split("### Requirements", 1)[0]
+            + "### Requirements\n\n"
+            + requirement
+            + "\n### Change Log\n\nreason: Initial scope.\n"
         )
-        parsed = parse_release(body, REPOSITORY)
-        self.assertEqual(len(parsed["entries"]), 2)
-        cleared = clear_pending_requirements(body)
-        self.assertIn("<details>Old material</details>", cleared)
-        self.assertEqual(parse_release(cleared, REPOSITORY)["entries"], [])
-        old = body.replace("### Pending Requirements", "### Archived Requirements")
-        self.assertFalse(parse_release(old, REPOSITORY)["has_pending_section"])
+        self.assertIn("  pull_requests:\n    -\n", requirement)
+        entries = parse_release(example, REPOSITORY, read_pr_requests=True)["entries"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["requested_prs"], [])
+        self.assertNotIn("label: Pull Requests", template)
+        self.assertFalse((root.parent / "ISSUE_TEMPLATE/010-release-plan.yml").exists())
 
-    def test_clearing_pending_input_keeps_template_and_managed_sections(self):
-        template = "<!-- ucm-requirement-template\n- Example\n-->\n"
-        prefix = PLAN.split("- Connector", 1)[0] + template + "\n"
-        input_body = prefix + "- #1785\n  prs: #20\n"
-        overview = (
-            f"\n{OVERVIEW_START}\n### Release Overview\nOld overview.\n{OVERVIEW_END}\n"
+    def test_only_requirements_section_is_parsed(self):
+        value = PLAN.replace(
+            "### Change Log", "### Functional Tests\n\n- [ ] A test\n\n### Change Log"
+        )
+        self.assertEqual(len(parse_release(value, REPOSITORY)["entries"]), 2)
+
+    def test_reference_writeback_is_idempotent_and_preserves_description(self):
+        entries = parse_release(PLAN, REPOSITORY)["entries"]
+        mappings = {e["key"]: n for e, n in zip(entries, [14, 13])}
+        patched = patch_references(PLAN, mappings, REPOSITORY)
+        self.assertIn("initial integration #14", patched)
+        self.assertEqual(patch_references(patched, mappings, REPOSITORY), patched)
+        actual = parse_release(patched, REPOSITORY)["entries"]
+        self.assertEqual([e["key"] for e in actual], ["issue-14", "issue-13"])
+        self.assertEqual(actual[0]["description"], entries[0]["description"])
+        self.assertEqual(actual, bind_entries(entries, mappings))
+
+    def test_full_issue_url_normalizes_only_the_title_reference(self):
+        url = f"https://github.com/{REPOSITORY}/issues/14"
+        body = PLAN.replace("initial integration []", f"initial integration [{url}]")
+        body = body.replace("Implement the connector.", f"See [{url}].")
+        before = parse_release(body, REPOSITORY)["entries"]
+        patched = patch_references(body, {}, REPOSITORY)
+        self.assertIn("initial integration #14", patched)
+        self.assertIn(f"See [{url}].", patched)
+        self.assertEqual(parse_release(patched, REPOSITORY)["entries"], before)
+        self.assertEqual(patch_references(patched, {}, REPOSITORY), patched)
+
+    def test_writeback_preserves_brackets_in_multiline_title(self):
+        body = PLAN.replace("- Connector v2", "- Connector [v2]")
+        key = parse_release(body, REPOSITORY)["entries"][0]["key"]
+        patched = patch_references(body, {key: 14}, REPOSITORY)
+        self.assertIn("- Connector [v2]\n  initial integration #14", patched)
+        self.assertEqual(parse_release(patched, REPOSITORY)["entries"][0]["number"], 14)
+
+    def test_pr_refresh_normalizes_legacy_full_url_without_scope_changes(self):
+        body = PLAN.replace(
+            "initial integration []",
+            f"initial integration [https://github.com/{REPOSITORY}/issues/14]",
+        )
+        patched = patch_pull_requests(body, {}, REPOSITORY)
+        self.assertIn("initial integration #14", patched)
+        self.assertEqual(
+            parse_release(body, REPOSITORY)["entries"],
+            parse_release(patched, REPOSITORY)["entries"],
+        )
+
+    def test_existing_references_and_issue15_regression(self):
+        body = PLAN.replace(
+            "Connector v2\n  initial integration []",
+            "Support GLM5.5 [https://github.com/" + REPOSITORY + "/issues/14]",
+        )
+        body = body.replace("Store interface []", "SGLang EPD [#13]")
+        self.assertEqual(
+            [e["number"] for e in parse_release(body, REPOSITORY)["entries"]], [14, 13]
+        )
+
+    def test_common_pasted_formats_normalize_to_markdown_links(self):
+        url = f"https://github.com/{REPOSITORY}/issues/14"
+        expected = None
+        for ref in (
+            f"[Issue]({url})",
+            f"[#14]({url})",
+            f"[{url}]",
+            "[#14]",
+            url,
+            "#14",
+            f"{REPOSITORY}#14",
+            f"[Issue]({url}#issuecomment-123)",
+            "[Issue](#14 )",
+            f"[Issue]( {url} )",
+        ):
+            with self.subTest(reference=ref):
+                body = PLAN.replace(
+                    "initial integration []", "initial integration " + ref
+                )
+                entry = parse_release(body, REPOSITORY)["entries"][0]
+                expected = expected or entry
+                self.assertEqual(entry, expected)
+                patched = patch_references(body, {}, REPOSITORY)
+                self.assertIn("initial integration #14", patched)
+                self.assertEqual(patch_references(patched, {}, REPOSITORY), patched)
+                self.assertEqual(
+                    parse_release(patched, REPOSITORY)["entries"][0], entry
+                )
+
+    def test_whole_title_can_be_a_markdown_link(self):
+        url = f"https://github.com/{REPOSITORY}/issues/14"
+        body = PLAN.replace(
+            "- Connector v2\n  initial integration []",
+            f"- [Connector integration]({url})",
+        )
+        entry = parse_release(body, REPOSITORY)["entries"][0]
+        self.assertEqual(entry["title"], "Connector integration")
+        self.assertEqual(entry["number"], 14)
+        self.assertEqual(
+            parse_release(patch_references(body, {}, REPOSITORY), REPOSITORY),
+            parse_release(body, REPOSITORY),
+        )
+
+    def test_issue15_whole_title_and_short_destination(self):
+        body = PLAN.replace(
+            "- Connector v2\n  initial integration []", "- [GLM5.5 support](#14 )"
+        )
+        patched = patch_references(body, {}, REPOSITORY)
+        self.assertIn("- GLM5.5 support #14", patched)
+        self.assertEqual(
+            parse_release(body, REPOSITORY), parse_release(patched, REPOSITORY)
+        )
+
+    def test_multiline_markdown_link_label_round_trips(self):
+        url = f"https://github.com/{REPOSITORY}/issues/14"
+        body = PLAN.replace(
+            "- Connector v2\n  initial integration []",
+            f"- [Connector v2\n  initial integration]({url})",
+        )
+        before = parse_release(body, REPOSITORY)["entries"]
+        patched = patch_references(body, {}, REPOSITORY)
+        self.assertIn("- Connector v2 initial integration #14", patched)
+        self.assertEqual(before, parse_release(patched, REPOSITORY)["entries"])
+        self.assertEqual(patch_references(patched, {}, REPOSITORY), patched)
+
+    def test_new_requirement_uses_empty_markdown_destination(self):
+        body = PLAN.replace("initial integration []", "initial integration [Issue]()")
+        entry = parse_release(body, REPOSITORY)["entries"][0]
+        self.assertIsNone(entry["number"])
+        self.assertEqual(entry["title"], "Connector v2 initial integration")
+        patched = patch_references(body, {entry["key"]: 14}, REPOSITORY)
+        self.assertIn(
+            "initial integration #14",
+            patched,
         )
         self.assertEqual(
-            clear_pending_requirements(input_body + overview), prefix + overview
+            parse_release(patched, REPOSITORY)["entries"][0],
+            dict(entry, key="issue-14", number=14),
         )
 
-    def test_existing_issue_references(self):
-        for reference in (
-            "#1785",
-            f"https://github.com/{REPOSITORY}/issues/1785",
-            f"[Existing](https://github.com/{REPOSITORY}/issues/1785)",
+    def test_markdown_link_destination_controls_mentions(self):
+        self.assertEqual(
+            issue_reference(
+                f"[#99](https://github.com/{REPOSITORY}/issues/14)", REPOSITORY
+            ),
+            14,
+        )
+        with self.assertRaises(OperationError):
+            issue_reference("#0", REPOSITORY)
+
+    def test_invalid_markdown_destinations_are_rejected(self):
+        for ref in (
+            "[Issue](https://github.com/other/repo/issues/14)",
+            f"[Issue](https://github.com/{REPOSITORY}/pull/14)",
+            "[Issue](javascript:alert)",
         ):
-            with self.subTest(reference=reference):
-                self.assertEqual(issue_reference(reference, REPOSITORY), 1785)
-                body = PLAN.replace(
-                    "- Store interface\n  description: Implement the first interface.",
-                    "- " + reference,
-                )
-                self.assertEqual(
-                    parse_release(body, REPOSITORY)["entries"][1]["number"], 1785
+            with self.subTest(reference=ref), self.assertRaises(OperationError):
+                parse_release(
+                    PLAN.replace(
+                        "initial integration []", "initial integration " + ref
+                    ),
+                    REPOSITORY,
                 )
 
-    def test_invalid_input_reports_line(self):
-        for replacement in (
-            " description: Wrong indentation",
-            "  assignee: @one @two",
-            "  prs: #10 #11",
-            "  prs: 10",
-            "  prs: #10,,#11",
-            "  prs: https://github.com/elsewhere/project/pull/10",
-            "  <details>",
-        ):
-            with self.subTest(replacement=replacement):
-                body = PLAN.replace(
-                    "  description: Implement the first interface.", replacement
-                )
-                with self.assertRaisesRegex(OperationError, "at line"):
-                    parse_release(body, REPOSITORY)
+    def test_invalid_input_reports_line_before_creation(self):
+        for bad in [
+            PLAN.replace("  description:", " description:", 1),
+            PLAN.replace("    Implement the connector.", "  Implement the connector."),
+            PLAN.replace("  assignee: @harrisonyhq", "  assignee: @a @b"),
+            PLAN.replace(
+                "  assignee: @harrisonyhq",
+                "  assignee: @harrisonyhq\n  assignee: @other",
+            ),
+            PLAN.replace("Store interface []", "Store interface [#abc]"),
+            PLAN.replace(
+                "Store interface []",
+                "Store interface [https://github.com/a/b/issues/1]",
+            ),
+            PLAN.replace(
+                "Store interface []",
+                "Store interface [https://github.com/" + REPOSITORY + "/pull/1]",
+            ),
+            PLAN.replace("Store interface []", "Connector v2 initial integration []"),
+        ]:
+            with self.subTest(body=bad), self.assertRaises(OperationError):
+                parse_release(bad, REPOSITORY)
+
+    def test_pr_display_does_not_change_scope(self):
+        body = patch_references(
+            PLAN, {parse_release(PLAN, REPOSITORY)["entries"][0]["key"]: 14}, REPOSITORY
+        )
+        before = parse_release(body, REPOSITORY)["entries"]
+        updated = patch_pull_requests(
+            body, {14: [{"number": 33, "state": "open", "merged_at": None}]}, REPOSITORY
+        )
+        self.assertIn("| open", updated)
+        self.assertEqual(before, parse_release(updated, REPOSITORY)["entries"])
+        self.assertEqual(
+            patch_pull_requests(
+                updated,
+                {14: [{"number": 33, "state": "open", "merged_at": None}]},
+                REPOSITORY,
+            ),
+            updated,
+        )
 
     def test_repository_root_endpoint(self):
         api = GitHub(REPOSITORY)
@@ -662,9 +842,11 @@ class RepositoryOperations(unittest.TestCase):
         merged = self.api.add_pr(10, "")
         merged.update(state="closed", merged_at="2026-01-02")
         self.api.add_pr(11, "")
-        self.api.items[1]["body"] = PLAN.replace(
-            "- Store interface",
-            f"  prs: #10, https://github.com/{REPOSITORY}/pull/11, #10\n\n- Store interface",
+        self.api.items[1]["body"] = task_requirements(PLAN, REPOSITORY).replace(
+            "  pull_requests:\n",
+            f"  pull_requests:\n    - #10\n    - https://github.com/{REPOSITORY}/pull/11\n"
+            f"    - [Same PR](https://github.com/{REPOSITORY}/pull/10)\n",
+            1,
         )
         self.controller.initialize_or_update(1, "release_init", True)
         self.assertFalse(self.api.native_links)
@@ -677,7 +859,7 @@ class RepositoryOperations(unittest.TestCase):
         )
         self.assertEqual(self.api.prs[10]["milestone"]["number"], 1)
         body = self.api.items[1]["body"]
-        self.assertEqual(parse_release(body, REPOSITORY)["entries"], [])
+        self.assertIn("    - #10 | merged\n    - #11 | open", body)
         _, overview = checklist_region(body, "overview")
         self.assertIn(f"- [ ] #{requirement}\n", overview)
         self.assertIn(
@@ -685,15 +867,16 @@ class RepositoryOperations(unittest.TestCase):
             f"[#11](https://github.com/{REPOSITORY}/pull/11) (open)",
             overview,
         )
+        self.assertNotIn("Same PR", body)
 
     def test_update_imports_pending_prs_and_clears_rendered_rows_after_unlink(self):
-        self.initialize()
+        state = self.initialize()
         requirement = 3
         self.api.projects[self.api.items[requirement]["node_id"]] = {"P_TEST": "item"}
         pr = self.api.add_pr(10, "")
-        reference = f"  prs: https://github.com/{REPOSITORY}/pull/10"
+        reference = f"    - [PR](https://github.com/{REPOSITORY}/pull/10)"
         self.api.items[1]["body"] = self.api.items[1]["body"].replace(
-            "### Change Log", f"- #3\n{reference}\n\n### Change Log"
+            "  pull_requests:\n", "  pull_requests:\n" + reference + "\n", 1
         )
         self.controller.handle({"issue": self.api.items[1]}, "issues")
         self.assertIn(reference, self.api.items[1]["body"])
@@ -712,15 +895,13 @@ class RepositoryOperations(unittest.TestCase):
         del self.api.native_links[requirement]
         self.controller.initialize_or_update(1, "update")
         self.assertFalse(self.api.native_links)
-        self.assertNotIn(
-            f"https://github.com/{REPOSITORY}/pull/10", self.api.items[1]["body"]
-        )
+        self.assertNotIn("#10 | open", self.api.items[1]["body"])
         self.assertIn("P_TEST", self.api.projects[pr["node_id"]])
 
     def test_pr_link_retry_recovers_after_lost_mutation_response(self):
         self.api.add_pr(10, "")
         self.api.items[1]["body"] = PLAN.replace(
-            "- Store interface", "  prs: #10\n\n- Store interface"
+            "  pull_requests:\n", "  pull_requests:\n    - #10\n", 1
         )
         call = self.api.call
 
@@ -734,36 +915,35 @@ class RepositoryOperations(unittest.TestCase):
             with patch.object(self.api, "call", side_effect=lose_response):
                 with self.assertRaisesRegex(OperationError, "link response lost"):
                     self.initialize()
-            self.assertIn("  prs: #10\n", self.api.items[1]["body"])
+            self.assertIn("    - #10\n", self.api.items[1]["body"])
             state = self.initialize()
         requirement = state["prs"]["10"]["requirements"][0]
         self.assertEqual(self.api.native_links[requirement], [(10, REPOSITORY)])
-        self.assertIn(
-            f"[#10](https://github.com/{REPOSITORY}/pull/10) (open)",
-            self.api.items[1]["body"],
-        )
+        self.assertIn("#10 | open", self.api.items[1]["body"])
 
     def test_init_rejects_cross_repository_pr_before_creating_issues(self):
         self.api.items[1]["body"] = PLAN.replace(
-            "- Store interface",
-            "  prs: https://github.com/elsewhere/project/pull/10\n\n- Store interface",
+            "  pull_requests:\n",
+            "  pull_requests:\n    - https://github.com/elsewhere/project/pull/10\n",
+            1,
         )
         with self.assertRaisesRegex(
-            OperationError, "same-repository PR numbers or URLs"
+            OperationError, "same-repository PR number or link"
         ):
             self.initialize()
         self.assertEqual(set(self.api.items), {1})
         self.assertFalse(self.api.native_links)
 
-    def test_plain_titles_create_issues_and_clear_the_pending_batch(self):
+    def test_plain_titles_create_issues_and_write_back_multiline_references(self):
+        self.api.items[1]["body"] = PLAN.replace(" []", "")
         state = self.initialize()
         self.assertEqual(
             set(state["scope"]), {"issue-1", "issue-2", "issue-3", "issue-4"}
         )
-        self.assertEqual(state["processed_requirements"], [3, 4])
-        self.assertEqual(
-            parse_release(self.api.items[1]["body"], REPOSITORY)["entries"], []
+        self.assertIn(
+            "- Connector v2\n  initial integration #3", self.api.items[1]["body"]
         )
+        self.assertIn("- Store interface #4", self.api.items[1]["body"])
         self.assertIn("Acceptance criteria:", self.api.items[3]["body"])
         self.assertNotIn("Release: #1", self.api.items[3]["body"])
         self.assertNotIn("Release: #1", self.api.items[4]["body"])
@@ -774,57 +954,24 @@ class RepositoryOperations(unittest.TestCase):
         self.initialize()
         self.api.items[1]["body"] = self.api.items[1]["body"].replace(
             "### Change Log",
-            "- New feature\n  description: New work.\n\n### Change Log",
+            "- New feature\n\n  description:\n    New work.\n\n  assignee:\n\n  pull_requests:\n\n### Change Log",
         )
         self.controller.initialize_or_update(1, "update")
-        self.assertEqual(
-            parse_release(self.api.items[1]["body"], REPOSITORY)["entries"], []
-        )
+        self.assertIn("- New feature #5", self.api.items[1]["body"])
         self.assertEqual(self.api.items[5]["title"], "New feature")
         self.assertIn("Release: #1", self.api.items[5]["body"])
         self.controller.initialize_or_update(1, "update")
         self.assertEqual(len(self.api.items), 5)
 
-    def test_update_preserves_entries_added_during_synchronization(self):
+    def test_description_trailing_whitespace_does_not_block_check(self):
         self.initialize()
         self.api.items[1]["body"] = self.api.items[1]["body"].replace(
-            "### Change Log", "- New feature\n\n### Change Log"
+            "Implement the first interface.", "Implement the first interface. "
         )
-        reconcile = self.controller.reconcile
-
-        def append_requirement(*args, **kwargs):
-            result = reconcile(*args, **kwargs)
-            checklist = self.api.items[1]
-            checklist["body"] = checklist["body"].replace(
-                "### Change Log", "- Later feature\n\n### Change Log"
-            )
-            return result
-
-        with patch.object(self.controller, "reconcile", side_effect=append_requirement):
-            with self.assertRaisesRegex(OperationError, "Pending requirements changed"):
-                self.controller.initialize_or_update(1, "update")
-        self.assertEqual(
-            [
-                entry["title"]
-                for entry in parse_release(self.api.items[1]["body"], REPOSITORY)[
-                    "entries"
-                ]
-            ],
-            ["New feature", "Later feature"],
-        )
-        result = self.controller.initialize_or_update(1, "update")
-        self.assertEqual(result["processed_requirements"], [5, 6])
-        self.assertEqual(len(self.api.items), 6)
-
-    def test_editing_an_applied_requirement_does_not_create_pending_input(self):
-        self.initialize()
-        self.api.items[4]["body"] = "Updated description."
-        self.api.items[4]["title"] = "Updated title"
         _, report = self.controller.release_check(1)
         self.assertFalse(report["pending_requirements"])
         self.controller.initialize_or_update(1, "update")
-        self.assertEqual(self.api.items[4]["body"], "Updated description.")
-        self.assertEqual(self.api.items[4]["title"], "Updated title")
+        self.assertIn("Implement the first interface. \n", self.api.items[1]["body"])
 
     def test_release_check_lists_open_features_bugs_and_missing_prs(self):
         self.initialize()
@@ -848,12 +995,14 @@ class RepositoryOperations(unittest.TestCase):
 
     def test_release_check_describes_pending_update_without_creating_scope(self):
         self.initialize()
-        self.api.items[1]["body"] = self.api.items[1]["body"].replace(
-            "### Change Log", "- New feature\n- #4\n\n### Change Log"
+        body = self.api.items[1]["body"]
+        self.api.items[1]["body"] = (
+            body[: body.index("- Store interface")]
+            + "- New feature []\n\n  description:\n    Planned work.\n\n  assignee:\n\n  pull_requests:\n\n### Change Log\n\nreason: Scope adjustment.\n"
         )
         count = len(self.api.items)
         _, report = self.controller.release_check(1)
-        self.assertEqual(report["pending_requirements"], ["New feature", "Issue #4"])
+        self.assertEqual(report["pending_requirements"], ["New feature"])
         self.assertEqual(len(self.api.items), count)
 
     def test_check_uses_merge_state_without_commit_comparison(self):
@@ -880,17 +1029,25 @@ class RepositoryOperations(unittest.TestCase):
     def test_release_check_persists_pending_edits_after_another_command(self):
         self.initialize()
         checklist = self.api.items[1]
+        body = checklist["body"]
+        body = body.replace("release_date: TBD", "release_date: 2026-12-01")
+        body = body.replace(
+            "Implement the connector.", "Implement the revised connector."
+        )
+        start, end = body.index("- Store interface"), body.index("### Change Log")
         checklist["body"] = (
-            checklist["body"]
-            .replace("release_date: TBD", "release_date: 2026-12-01")
-            .replace("### Change Log", "- New requirement\n\n### Change Log")
+            body[:start]
+            + "- New requirement\n\n  description:\n    New work.\n\n  assignee:\n\n  pull_requests:\n\n"
+            + body[end:]
         )
         self.run_command("/release_check")
         body = self.api.items[1]["body"]
         _, result = checklist_region(body, "check")
         self.assertIn("**Blocked**", result)
         self.assertIn("Open requirements and other Issues · #3, #4", result)
-        self.assertIn("Pending requirements or PR links · New requirement", result)
+        self.assertIn("Added requirements · New requirement", result)
+        self.assertIn("Removed requirements · #4", result)
+        self.assertIn("Edited requirements · #3", result)
         self.assertIn("Edited release fields · release_date", result)
         self.run_command("/update --dry-run")
         self.assertEqual(
@@ -952,7 +1109,7 @@ class RepositoryOperations(unittest.TestCase):
         self.assertIn("**Succeeded** · `/release_init`", self.api.items[1]["body"])
         self.api.add_pr(10, "")
         self.api.items[1]["body"] = self.api.items[1]["body"].replace(
-            "### Change Log", "- #3\n  prs: #10\n\n### Change Log"
+            "  pull_requests:\n", "  pull_requests:\n    - #10\n", 1
         )
         comment = self.run_command("/update --dry-run")
         body = self.api.items[1]["body"]
@@ -1289,6 +1446,7 @@ class RepositoryOperations(unittest.TestCase):
         return comment
 
     def test_preview_performs_no_writes_and_apply_creates_flat_requirements(self):
+        self.api.items[1]["body"] = PLAN.replace("[]", "[Issue]()")
         before = self.api.items[1]["body"]
         self.controller.initialize_or_update(1, "release_init", True)
         self.assertEqual(set(self.api.items), {1})
@@ -1301,6 +1459,7 @@ class RepositoryOperations(unittest.TestCase):
         self.assertEqual(len(self.api.items), 4)
 
     def test_recovery_after_lost_create_response(self):
+        self.api.items[1]["body"] = PLAN.replace(" []", "")
         self.api.lose_response_for = "Store interface"
         with self.assertRaises(OperationError):
             self.initialize()
@@ -1308,20 +1467,25 @@ class RepositoryOperations(unittest.TestCase):
         self.assertEqual(len(self.api.items), 4)
         self.assertEqual(len(self.api.milestones), 1)
 
-    def test_moving_an_applied_issue_does_not_block_another_batch(self):
+    def test_remove_retains_issue_and_manual_milestone(self):
         self.initialize()
         self.api.items[4]["milestone"] = {"number": 22, "title": "0.13.0"}
-        self.api.items[1]["body"] = self.api.items[1]["body"].replace(
-            "### Change Log", "- New feature\n\n### Change Log"
+        body = self.api.items[1]["body"]
+        self.api.items[1]["body"] = (
+            body[: body.index("- Store interface")]
+            + "### Change Log\n\nreason: Deferred.\n"
         )
-        state = self.controller.initialize_or_update(1, "update")
-        self.assertNotIn("issue-4", state["scope"])
+        self.controller.initialize_or_update(1, "update")
+        self.assertNotIn("issue-4", self.controller.reconcile(1)["scope"])
         self.assertEqual(self.api.items[4]["milestone"]["number"], 22)
-        self.assertEqual(self.api.items[5]["title"], "New feature")
 
     def test_checklist_removal_leaves_milestone_as_source_of_scope(self):
         self.initialize()
         self.api.parents[4] = 3
+        body = self.api.items[1]["body"]
+        self.api.items[1]["body"] = (
+            body[: body.index("- Store interface")] + "### Change Log\n"
+        )
         state = self.controller.initialize_or_update(1, "update")
         self.assertIn("issue-4", state["scope"])
         self.assertEqual(self.api.items[4]["milestone"]["number"], 1)
@@ -1393,10 +1557,7 @@ class RepositoryOperations(unittest.TestCase):
         pr["merged_at"] = "2026-11-18T00:00:00Z"
         pr["state"] = "closed"
         self.controller.reconcile(1)
-        self.assertIn(
-            f"[#10](https://github.com/{REPOSITORY}/pull/10) (merged)",
-            self.api.items[1]["body"],
-        )
+        self.assertIn("| merged", self.api.items[1]["body"])
 
     def test_conflicting_versions_leave_milestone_unassigned(self):
         self.initialize()
@@ -1452,7 +1613,9 @@ class RepositoryOperations(unittest.TestCase):
         state, report = self.controller.release_check(1)
         self.assertEqual(report["status"], "ready")
         self.assertNotIn("verification", state)
-        self.assertFalse(report["pending_requirements"])
+        self.assertNotIn(
+            "Pending", self.api.items[1]["body"].split("### Release Check")[0]
+        )
 
     def test_unassigned_bug_does_not_block_other_versions(self):
         self.initialize()

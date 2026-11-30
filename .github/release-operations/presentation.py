@@ -142,9 +142,7 @@ def release_body(body, state, repository):
     return set_checklist_region(body, "overview", overview)
 
 
-def command_feedback(
-    body, command, status, details, comment_url, run_url, *, summary=""
-):
+def command_feedback(body, command, status, details, comment_url, run_url):
     icon = {
         "Running": "🔄",
         "Succeeded": "✅",
@@ -157,8 +155,6 @@ def command_feedback(
     heading = f"### Latest Release Command\n\n{icon} **{status}** · `{command}`"
     if links:
         heading += " · " + " · ".join(links)
-    if summary:
-        heading += "\n\n" + summary
     body, _ = replace_region(body, COMMAND_START, COMMAND_END)
     body = body.rstrip()
     content = heading
@@ -216,11 +212,18 @@ def check_details(report, *, split_open_issues=False):
     for key, label in categories:
         if report[key]:
             lines.append(f"- {label} · " + ", ".join(f"#{n}" for n in report[key]))
-    if values := report.get("unsynced", {}).get("metadata", []):
-        lines.append(
-            "- Pending `/update` · Edited release fields · "
-            + ", ".join(escape(value) for value in values)
-        )
+    for key, label in (
+        ("added", "Added requirements"),
+        ("removed", "Removed requirements"),
+        ("changed", "Edited requirements"),
+        ("metadata", "Edited release fields"),
+    ):
+        values = report.get("unsynced", {}).get(key, [])
+        if values:
+            lines.append(
+                f"- Pending `/update` · {label} · "
+                + ", ".join(escape(value) for value in values)
+            )
     return "\n".join(lines)
 
 

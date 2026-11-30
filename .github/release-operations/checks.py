@@ -20,16 +20,23 @@ def fingerprint(value):
 
 def plan_baseline(plan):
     return {
+        "requirements": {
+            str(entry["number"]): fingerprint(
+                [entry["title"], entry["description"].rstrip(), entry["developer"]]
+            )
+            for entry in plan["entries"]
+            if entry["number"] is not None
+        },
         "metadata": {
             key: fingerprint(value) for key, value in sorted(plan["metadata"].items())
         },
     }
 
 
-def save_plan_baseline(body, plan, *, reset_check=False):
+def save_plan_baseline(body, plan):
     baseline = json.dumps(plan_baseline(plan), separators=(",", ":"), sort_keys=True)
     updated = set_checklist_region(body, "plan", f"<!-- {baseline} -->")
-    if updated != body or reset_check:
+    if updated != body:
         updated = set_checklist_region(
             updated,
             "check",
@@ -44,17 +51,34 @@ def pending_plan_changes(body, plan):
         if not region:
             return {}
         snapshot = region.splitlines()[1].removeprefix("<!-- ").removesuffix(" -->")
-        metadata = json.loads(snapshot)["metadata"]
-        if not isinstance(metadata, dict):
+        previous = json.loads(snapshot)
+        requirements, metadata = previous["requirements"], previous["metadata"]
+        if not isinstance(requirements, dict) or not isinstance(metadata, dict):
+            return {}
+        if not all(number.isdecimal() for number in requirements):
             return {}
     except (ValueError, IndexError, KeyError, TypeError):
         return {}
-    current = plan_baseline(plan)["metadata"]
+    current = plan_baseline(plan)
     return {
+        "added": [
+            entry["title"] + (f" #{entry['number']}" if entry["number"] else "")
+            for entry in plan["entries"]
+            if str(entry["number"]) not in requirements
+        ],
+        "removed": [
+            f"#{n}"
+            for n in sorted(requirements.keys() - current["requirements"].keys())
+        ],
+        "changed": [
+            f"#{n}"
+            for n, value in current["requirements"].items()
+            if n in requirements and value != requirements[n]
+        ],
         "metadata": [
             name
-            for name in sorted(current.keys() | metadata.keys())
-            if current.get(name) != metadata.get(name)
+            for name in sorted(current["metadata"].keys() | metadata.keys())
+            if current["metadata"].get(name) != metadata.get(name)
         ],
     }
 
@@ -70,7 +94,7 @@ class ReleaseChecks:
         with self.snapshots():
             state = self.reconcile(release)
             source = self.issue(release)
-            plan = parse_release(source["body"], self.repository)
+            plan = parse_release(source["body"], self.repository, read_pr_requests=True)
             if plan["version"] != state["version"]:
                 raise OperationError(
                     "Release version differs from the Checklist Milestone"
@@ -83,7 +107,12 @@ class ReleaseChecks:
                     linked.setdefault(str(item["number"]), {})
             prs = self.pull_requests({int(number) for number in linked})
             tracked_issues = {int(number) for number in state["observed"]}
-            pending = [entry["title"] for entry in plan["entries"]]
+            pending = [
+                entry["title"]
+                for entry in plan["entries"]
+                if entry["number"] is None
+                or (entry["number"] in tracked_issues and entry["requested_prs"])
+            ]
             issues_with_pr = {
                 issue
                 for record in state["prs"].values()

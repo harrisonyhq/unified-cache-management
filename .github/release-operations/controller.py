@@ -35,8 +35,10 @@ from presentation import (
 )
 from syntax import (
     OperationError,
-    clear_pending_requirements,
+    bind_entries,
     parse_release,
+    patch_pull_requests,
+    patch_references,
 )
 
 ORIGIN = "<!-- ucm-origin:{release}:{key} -->"
@@ -353,11 +355,7 @@ class Controller(
         source = self.issue(release)
         if not has_label(source, "release"):
             raise OperationError("版本入口需要 release 标签")
-        parsed = parse_release(source["body"], self.repository)
-        if not parsed["has_pending_section"]:
-            raise OperationError(
-                "Add a '### Pending Requirements' section to the Checklist"
-            )
+        parsed = parse_release(source["body"], self.repository, read_pr_requests=True)
         entries = parsed["entries"]
         target = milestone_number(source)
         archive = self.archive(release)
@@ -421,11 +419,7 @@ class Controller(
             preview = [
                 {
                     "issue": entry["number"],
-                    "title": (
-                        existing[entry["number"]]["title"]
-                        if entry["number"]
-                        else entry["title"]
-                    ),
+                    "title": entry["title"],
                     "requested_prs": entry["requested_prs"],
                 }
                 for entry in entries
@@ -504,40 +498,31 @@ class Controller(
             objects[entry["key"]] = item["number"]
 
         latest = self.issue(release)
-        if parse_release(latest["body"], self.repository) != parsed:
+        expected = dict(parsed, entries=bind_entries(entries, objects))
+        latest_plan = parse_release(
+            latest["body"], self.repository, read_pr_requests=True
+        )
+        latest_plan["entries"] = bind_entries(latest_plan["entries"], objects)
+        if latest_plan != expected:
             raise OperationError(
                 "Release body changed while applying the plan; retry the command"
             )
-        self.link_requested_pull_requests(
-            [dict(entry, number=objects[entry["key"]]) for entry in entries]
-        )
+        patched = patch_references(latest["body"], objects, self.repository)
+        latest = self.patch_issue(latest, {"body": patched})
+        self.link_requested_pull_requests(expected["entries"])
         pin_warning = self.release_pin(release) if not initialized else None
         state = self.reconcile(release, source=latest)
         latest = self.issue(release)
-        if parse_release(latest["body"], self.repository) != parsed:
-            raise OperationError(
-                "Pending requirements changed while applying the plan; retry the command"
-            )
-        updated = save_plan_baseline(
-            clear_pending_requirements(latest["body"]),
-            parsed,
-            reset_check=bool(entries),
-        )
+        updated = save_plan_baseline(latest["body"], expected)
         if pin_warning:
             updated = update_attention(updated, pin_warning=pin_warning)
         self.patch_issue(latest, {"body": updated})
-        state["processed_requirements"] = list(objects.values())
         report_result(
-            "Release plan applied",
-            {
-                "checklist": release,
-                "milestone": version,
-                "processed_requirements": state["processed_requirements"],
-            },
+            "Release plan applied", {"checklist": release, "milestone": version}
         )
         return state
 
-    def refresh_release_body(self, source, state):
+    def refresh_release_body(self, source, state, rows):
         original = source["body"]
         warnings = [
             f"PR #{number} has linked Issues in different Milestones. Set its Milestone manually."
@@ -545,11 +530,13 @@ class Controller(
             if pr["conflict"]
         ]
         try:
-            parse_release(original, self.repository)
+            parse_release(original, self.repository, read_pr_requests=True)
+            body = patch_pull_requests(original, rows, self.repository)
         except OperationError as error:
-            print(f"Invalid Checklist #{source['number']}: {error}")
+            print(f"Cannot refresh PR references for #{source['number']}: {error}")
             warnings.append(f"Checklist requires attention · {error}")
-        patched = release_body(original, state, self.repository)
+            body = original
+        patched = release_body(body, state, self.repository)
         _, attention = checklist_region(original, "attention")
         pin_warning = None
         if any(line.startswith(PIN_WARNING_PREFIX) for line in attention.splitlines()):
@@ -636,7 +623,7 @@ class Controller(
                 )
             if "Bugfix" in self.config["projects"]:
                 self.project_item(bug, "Bugfix", status=project_status)
-        self.refresh_release_body(source, state)
+        self.refresh_release_body(source, state, rows)
         return state
 
     def authorize(self, actor):
@@ -675,7 +662,6 @@ class Controller(
             print(f"Could not write running status for #{release}: {error}")
 
         status = "Succeeded"
-        summary = ""
         try:
             if is_plan:
                 dry_run = bool(is_plan[2])
@@ -688,10 +674,6 @@ class Controller(
                         f"[Milestone {milestone['title']}]({milestone['html_url']})"
                         f" · Bug Archive #{result['archive']}"
                     )
-                    issues = result["processed_requirements"]
-                    summary = f"Processed requirements: {len(issues)}"
-                    if issues:
-                        details += "\n\n" + "\n".join(f"- #{n}" for n in issues)
             else:
                 _, report = self.release_check(release)
                 self.write_release_check(release, report, self.command_run_url())
@@ -713,9 +695,7 @@ class Controller(
                     f"Could not write command feedback for #{release}: {feedback_error}"
                 )
             raise
-        self.write_command_feedback(
-            release, command, comment, status, details, summary=summary
-        )
+        self.write_command_feedback(release, command, comment, status, details)
 
     def acknowledge_comment(self, comment):
         if not (comment_id := comment.get("id")):
@@ -729,9 +709,7 @@ class Controller(
         except OperationError as error:
             print(f"Comment #{comment_id} acknowledgement unavailable: {error}")
 
-    def write_command_feedback(
-        self, release, command, comment, status, details, *, summary=""
-    ):
+    def write_command_feedback(self, release, command, comment, status, details):
         issue = self.issue(release)
         body = command_feedback(
             issue["body"],
@@ -740,7 +718,6 @@ class Controller(
             details,
             comment.get("html_url"),
             self.command_run_url(),
-            summary=summary,
         )
         self.patch_issue(issue, {"body": body})
 
