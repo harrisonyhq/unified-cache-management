@@ -6,6 +6,15 @@
     "max_api_calls": 300
   },
   "reference_project": "https://github.com/orgs/vllm-project/projects/31",
+  "requirements_project": {
+    "id": "PVT_kwHODR684c4BuAvT",
+    "version_field_id": "PVTSSF_lAHODR684c4BuAvTzhsHQ4o",
+    "views": {
+      "0.11.0": "https://github.com/users/harrisonyhq/projects/9/views/2",
+      "0.12.0": "https://github.com/users/harrisonyhq/projects/9/views/3",
+      "0.12.1": "https://github.com/users/harrisonyhq/projects/9/views/4"
+    }
+  },
   "projects": {
     "模型适配": {
       "id": "PVT_kwHODR684c4Br_t6",
