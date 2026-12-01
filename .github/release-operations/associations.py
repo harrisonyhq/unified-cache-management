@@ -294,7 +294,6 @@ class PullRequestAssociations:
                     desired.update(self.memberships(item))
                 elif bugfix:
                     desired.add(bugfix["id"])
-            desired.discard(self.config.get("requirements_project", {}).get("id"))
             if desired:
                 projects[number] = desired
         self.prefetch_memberships([prs[number] for number in projects])

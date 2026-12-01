@@ -1685,7 +1685,11 @@ class RepositoryOperations(unittest.TestCase):
 
     def test_native_links_union_projects_and_unlink_preserves_milestone(self):
         self.initialize()
-        self.api.projects["I_3"] = {"P_CONNECTOR": "M_REQ"}
+        self.controller.config["requirements_project"] = {"id": "P_REQUIREMENTS"}
+        self.api.projects["I_3"] = {
+            "P_CONNECTOR": "M_REQ",
+            "P_REQUIREMENTS": "M_REQUIREMENTS",
+        }
         self.api.projects["I_4"] = {"P_STORE": "M_REQ2"}
         self.api.add_pr(10, "")
         self.api.native_links.update({3: [(10, REPOSITORY)], 4: [(10, REPOSITORY)]})
@@ -1693,7 +1697,9 @@ class RepositoryOperations(unittest.TestCase):
         self.assertEqual(
             self.controller.reconcile(1)["prs"]["10"]["requirements"], [3, 4]
         )
-        self.assertEqual(set(self.api.projects["I_10"]), {"P_CONNECTOR", "P_STORE"})
+        self.assertEqual(
+            set(self.api.projects["I_10"]), {"P_CONNECTOR", "P_REQUIREMENTS", "P_STORE"}
+        )
         self.api.native_links.clear()
         self.controller.reconcile(1)
         self.assertEqual(self.api.prs[10]["milestone"]["number"], 1)
